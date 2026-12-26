@@ -8,7 +8,10 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(5000),
   FRONTEND_URL: z.string().url().default("http://localhost:3000"),
 
-  MONGODB_URI: z.string().default("mongodb://127.0.0.1:27017/caterpro"),
+  MONGODB_URI: z
+    .string()
+    .default("mongodb://127.0.0.1:27017/caterpro")
+    .transform((v) => v.trim().replace(/^["']|["']$/g, "").replace(/^MONGODB_URI=/i, "").trim()),
   MONGODB_DB_NAME: z.string().min(1).default("caterpro"),
 
   BETTER_AUTH_URL: z.string().url().default("http://localhost:3000"),
