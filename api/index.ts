@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
-import { connectDatabase } from "../src/config/database.js";
-import app from "../src/server.js";
+import { connectDatabase } from "../dist/config/database.js";
+import app from "../dist/server.js";
 
 let initialized = false;
 
