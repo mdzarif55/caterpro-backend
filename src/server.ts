@@ -72,6 +72,17 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 // Sanitize against NoSQL operator injection and prototype pollution
 app.use(sanitizeRequest);
 
+// Friendly root status route
+app.get("/", (_req, res) => {
+  res.json({
+    success: true,
+    service: "caterpro-backend",
+    status: "ok",
+    health: "/api/health",
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Health check
 app.get("/api/health", (_req, res) => {
   res.json({
