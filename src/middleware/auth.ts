@@ -1,15 +1,27 @@
 import { NextFunction, Request, Response } from "express";
-import { createRemoteJWKSet, jwtVerify } from "jose";
 import { ObjectId } from "mongodb";
 import { Collections } from "../config/database.js";
 import { env } from "../config/env.js";
 import { AccountStatus, AuthUser, UserRole } from "../types/index.js";
 import { AppError } from "../utils/errors.js";
 
-let jwksResolver: ReturnType<typeof createRemoteJWKSet> | null = null;
+// Load ESM-only `jose` dynamically so it works in CommonJS serverless runtimes (Vercel)
+type JoseModule = typeof import("jose");
+let josePromise: Promise<JoseModule> | null = null;
+let jwksResolver: ReturnType<JoseModule["createRemoteJWKSet"]> | null = null;
 
-function getJwks() {
+async function getJose(): Promise<JoseModule> {
+  if (!josePromise) {
+    // Use Function wrapper to prevent tsc from transpiling dynamic import() into require()
+    const dynamicImport = new Function("specifier", "return import(specifier)");
+    josePromise = dynamicImport("jose") as Promise<JoseModule>;
+  }
+  return josePromise;
+}
+
+async function getJwks() {
   if (!jwksResolver) {
+    const { createRemoteJWKSet } = await getJose();
     jwksResolver = createRemoteJWKSet(new URL(env.BETTER_AUTH_JWKS_URL), {
       timeoutDuration: 8000,
     });
@@ -20,7 +32,9 @@ function getJwks() {
 async function resolveUserFromToken(token: string): Promise<AuthUser> {
   let payload: Record<string, unknown>;
   try {
-    const result = await jwtVerify(token, getJwks(), {
+    const { jwtVerify } = await getJose();
+    const jwks = await getJwks();
+    const result = await jwtVerify(token, jwks, {
       issuer: env.BETTER_AUTH_ISSUER,
       audience: env.BETTER_AUTH_AUDIENCE,
     });
