@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextFunction, Request, Response } from "express";
 import { ObjectId } from "mongodb";
 import { Collections } from "../config/database.js";
@@ -5,47 +6,138 @@ import { env } from "../config/env.js";
 import { AccountStatus, AuthUser, UserRole } from "../types/index.js";
 import { AppError } from "../utils/errors.js";
 
-// Load ESM-only `jose` dynamically so it works in CommonJS serverless runtimes (Vercel)
-type JoseModule = typeof import("jose");
-let josePromise: Promise<JoseModule> | null = null;
-let jwksResolver: ReturnType<JoseModule["createRemoteJWKSet"]> | null = null;
-
-async function getJose(): Promise<JoseModule> {
-  if (!josePromise) {
-    // Use Function wrapper to prevent tsc from transpiling dynamic import() into require()
-    const dynamicImport = new Function("specifier", "return import(specifier)");
-    josePromise = dynamicImport("jose") as Promise<JoseModule>;
-  }
-  return josePromise;
+interface JwkKey {
+  kid?: string;
+  kty: string;
+  crv?: string;
+  alg?: string;
+  x?: string;
+  [key: string]: unknown;
 }
 
-async function getJwks() {
-  if (!jwksResolver) {
-    const { createRemoteJWKSet } = await getJose();
-    jwksResolver = createRemoteJWKSet(new URL(env.BETTER_AUTH_JWKS_URL), {
-      timeoutDuration: 8000,
-    });
+interface JwksCache {
+  keys: JwkKey[];
+  fetchedAt: number;
+}
+
+let jwksCache: JwksCache | null = null;
+const JWKS_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+async function fetchJwks(forceRefresh = false): Promise<JwkKey[]> {
+  if (!forceRefresh && jwksCache && Date.now() - jwksCache.fetchedAt < JWKS_TTL_MS) {
+    return jwksCache.keys;
   }
-  return jwksResolver;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(env.BETTER_AUTH_JWKS_URL, {
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      throw new Error(`JWKS fetch failed (${res.status})`);
+    }
+    const data = (await res.json()) as { keys?: JwkKey[] };
+    if (!Array.isArray(data.keys) || data.keys.length === 0) {
+      throw new Error("JWKS response contained no keys");
+    }
+    jwksCache = { keys: data.keys, fetchedAt: Date.now() };
+    return data.keys;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function decodeBase64UrlJson<T>(segment: string): T {
+  return JSON.parse(Buffer.from(segment, "base64url").toString("utf8")) as T;
+}
+
+function verifyAudienceClaim(audClaim: unknown, expected: string): boolean {
+  if (!expected) return true;
+  if (typeof audClaim === "string") return audClaim.replace(/\/+$/, "") === expected;
+  if (Array.isArray(audClaim)) {
+    return audClaim.some(
+      (a) => typeof a === "string" && a.replace(/\/+$/, "") === expected
+    );
+  }
+  return false;
+}
+
+/**
+ * Cryptographically verifies BetterAuth EdDSA/Ed25519 JWTs using Node's native `node:crypto`
+ * and remote JWKS — zero ESM/CJS bundling issues on Vercel serverless runtimes.
+ */
+async function verifyBetterAuthJwt(token: string): Promise<Record<string, unknown>> {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Malformed JWT structure");
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  const payload = decodeBase64UrlJson<Record<string, unknown>>(payloadB64);
+
+  if (header.alg !== "EdDSA") {
+    throw new Error(`Unsupported JWT algorithm: ${String(header.alg)}`);
+  }
+
+  // Locate matching public key (re-fetch JWKS once if kid rotated)
+  let keys = await fetchJwks(false);
+  let jwk = header.kid ? keys.find((k) => k.kid === header.kid) : keys[0];
+  if (!jwk && header.kid) {
+    keys = await fetchJwks(true);
+    jwk = keys.find((k) => k.kid === header.kid);
+  }
+  if (!jwk) {
+    throw new Error("Signing key not found in JWKS");
+  }
+
+  const publicKey = crypto.createPublicKey({
+    key: jwk as crypto.JsonWebKey,
+    format: "jwk",
+  });
+
+  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
+  const signature = Buffer.from(signatureB64, "base64url");
+
+  const validSignature = crypto.verify(null, signingInput, publicKey, signature);
+  if (!validSignature) {
+    throw new Error("Invalid JWT signature");
+  }
+
+  // Validate time claims
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp === "number" && payload.exp < nowSec) {
+    throw new Error("JWT expired");
+  }
+  if (typeof payload.nbf === "number" && payload.nbf > nowSec + 30) {
+    throw new Error("JWT not yet valid");
+  }
+
+  // Validate issuer & audience
+  const expectedIssuer = env.BETTER_AUTH_ISSUER.replace(/\/+$/, "");
+  const tokenIssuer =
+    typeof payload.iss === "string" ? payload.iss.replace(/\/+$/, "") : "";
+  if (expectedIssuer && tokenIssuer !== expectedIssuer) {
+    throw new Error(`Issuer mismatch (got ${tokenIssuer})`);
+  }
+
+  const expectedAudience = env.BETTER_AUTH_AUDIENCE.replace(/\/+$/, "");
+  if (expectedAudience && !verifyAudienceClaim(payload.aud, expectedAudience)) {
+    throw new Error("Audience mismatch");
+  }
+
+  return payload;
 }
 
 async function resolveUserFromToken(token: string): Promise<AuthUser> {
   let payload: Record<string, unknown>;
   try {
-    const { jwtVerify } = await getJose();
-    const jwks = await getJwks();
-    const result = await jwtVerify(token, jwks, {
-      issuer: env.BETTER_AUTH_ISSUER,
-      audience: env.BETTER_AUTH_AUDIENCE,
-    });
-    payload = result.payload as Record<string, unknown>;
+    payload = await verifyBetterAuthJwt(token);
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : "JWT verification failed";
-    console.error("Auth JWT verify error:", errMsg, {
-      jwksUrl: env.BETTER_AUTH_JWKS_URL,
-      expectedIssuer: env.BETTER_AUTH_ISSUER,
-      expectedAudience: env.BETTER_AUTH_AUDIENCE,
-    });
+    console.error("Auth JWT verify error:", errMsg);
     throw new AppError(
       `Invalid or expired authentication token (${errMsg})`,
       401,
@@ -58,7 +150,7 @@ async function resolveUserFromToken(token: string): Promise<AuthUser> {
     throw new AppError("Authentication token missing subject claim", 401, "INVALID_TOKEN");
   }
 
-  // BetterAuth MongoDB adapter stores user documents with string `id` or ObjectId `_id`
+  // BetterAuth MongoDB adapter stores user documents with ObjectId `_id` (or string `id`)
   const queries: Record<string, unknown>[] = [{ id: userId }];
   if (ObjectId.isValid(userId)) {
     queries.push({ _id: new ObjectId(userId) });
