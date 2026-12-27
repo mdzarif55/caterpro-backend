@@ -47,13 +47,25 @@ if (!parsed.success) {
   throw new Error(`Invalid environment variables: ${details}`);
 }
 
+const stripTrailingSlash = (url: string) => url.trim().replace(/\/+$/, "");
+
 const raw = parsed.data;
+const normalizedFrontendUrl = stripTrailingSlash(raw.FRONTEND_URL);
+const normalizedAuthUrl = stripTrailingSlash(raw.BETTER_AUTH_URL);
 
 export const env = {
   ...raw,
-  BETTER_AUTH_JWKS_URL: raw.BETTER_AUTH_JWKS_URL ?? `${raw.BETTER_AUTH_URL}/api/auth/jwks`,
-  BETTER_AUTH_ISSUER: raw.BETTER_AUTH_ISSUER ?? raw.BETTER_AUTH_URL,
-  BETTER_AUTH_AUDIENCE: raw.BETTER_AUTH_AUDIENCE ?? raw.BETTER_AUTH_URL,
+  FRONTEND_URL: normalizedFrontendUrl,
+  BETTER_AUTH_URL: normalizedAuthUrl,
+  BETTER_AUTH_JWKS_URL: raw.BETTER_AUTH_JWKS_URL
+    ? stripTrailingSlash(raw.BETTER_AUTH_JWKS_URL)
+    : `${normalizedAuthUrl}/api/auth/jwks`,
+  BETTER_AUTH_ISSUER: raw.BETTER_AUTH_ISSUER
+    ? stripTrailingSlash(raw.BETTER_AUTH_ISSUER)
+    : normalizedAuthUrl,
+  BETTER_AUTH_AUDIENCE: raw.BETTER_AUTH_AUDIENCE
+    ? stripTrailingSlash(raw.BETTER_AUTH_AUDIENCE)
+    : normalizedAuthUrl,
   isSslConfigured: Boolean(raw.SSLCOMMERZ_STORE_ID && raw.SSLCOMMERZ_STORE_PASSWORD),
   isGeminiConfigured: Boolean(raw.GEMINI_API_KEY),
 };

@@ -40,8 +40,17 @@ async function resolveUserFromToken(token: string): Promise<AuthUser> {
     });
     payload = result.payload as Record<string, unknown>;
   } catch (err) {
-    // Provide clear error without exposing cryptographic internals
-    throw new AppError("Invalid or expired authentication token", 401, "INVALID_TOKEN");
+    const errMsg = err instanceof Error ? err.message : "JWT verification failed";
+    console.error("Auth JWT verify error:", errMsg, {
+      jwksUrl: env.BETTER_AUTH_JWKS_URL,
+      expectedIssuer: env.BETTER_AUTH_ISSUER,
+      expectedAudience: env.BETTER_AUTH_AUDIENCE,
+    });
+    throw new AppError(
+      `Invalid or expired authentication token (${errMsg})`,
+      401,
+      "INVALID_TOKEN"
+    );
   }
 
   const userId = typeof payload.sub === "string" ? payload.sub : "";
